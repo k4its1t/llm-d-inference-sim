@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,8 +35,9 @@ import (
 )
 
 type Communication struct {
-	logger    logr.Logger
-	simulator *vllmsim.VllmSimulator
+	logger     logr.Logger
+	simulator  *vllmsim.VllmSimulator
+	adminToken string
 
 	// set to 1 during graceful shutdown; new requests are rejected while draining
 	stopping atomic.Bool
@@ -57,13 +59,23 @@ type Communication struct {
 }
 
 func New(logger logr.Logger, simulator *vllmsim.VllmSimulator) *Communication {
-	return &Communication{logger: logger, simulator: simulator, startTime: time.Now()}
+	c := newCommunication(logger, simulator)
+	return &c
 }
 
 func Start(ctx context.Context, logger logr.Logger, simulator *vllmsim.VllmSimulator) error {
-	c := Communication{logger: logger, simulator: simulator, startTime: time.Now()}
+	c := newCommunication(logger, simulator)
 	c.logger.V(logging.INFO).Info("Starting communication layer")
 	return c.start(ctx)
+}
+
+func newCommunication(logger logr.Logger, simulator *vllmsim.VllmSimulator) Communication {
+	return Communication{
+		logger:     logger,
+		simulator:  simulator,
+		adminToken: os.Getenv("SIM_ADMIN_TOKEN"),
+		startTime:  time.Now(),
+	}
 }
 
 func (c *Communication) start(ctx context.Context) error {

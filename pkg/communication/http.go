@@ -19,6 +19,7 @@ package communication
 import (
 	"bufio"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -77,22 +78,22 @@ func (c *Communication) startHTTPServer(ctx context.Context, listener net.Listen
 	// supports /models API
 	r.GET("/v1/models", c.HandleModels)
 	// support load/unload of lora adapter
-	r.POST("/v1/load_lora_adapter", c.HandleLoadLora)
-	r.POST("/v1/unload_lora_adapter", c.HandleUnloadLora)
+	r.POST("/v1/load_lora_adapter", c.adminOnly(c.HandleLoadLora))
+	r.POST("/v1/unload_lora_adapter", c.adminOnly(c.HandleUnloadLora))
 	// supports /metrics prometheus API
 	r.GET("/metrics", fasthttpadaptor.NewFastHTTPHandler(promhttp.HandlerFor(c.simulator.Context.MetricsRegistry(), promhttp.HandlerOpts{})))
-	r.POST("/fake_metrics", c.HandleFakeMetrics)
+	r.POST("/fake_metrics", c.adminOnly(c.HandleFakeMetrics))
 	// supports standard Kubernetes health and readiness checks
 	r.GET("/health", c.HandleHealth)
 	r.GET("/health/ready", c.HandleHealthReady)
 	// emulates vLLM's Mooncake bootstrap endpoint on the prefill pod; the routing sidecar queries it to resolve remote engine ids
 	r.GET("/query", c.HandleMooncakeQuery)
 	r.POST("/tokenize", c.HandleTokenize)
-	r.POST("/sleep", c.HandleSleep)
-	r.POST("/wake_up", c.HandleWakeUp)
+	r.POST("/sleep", c.adminOnly(c.HandleSleep))
+	r.POST("/wake_up", c.adminOnly(c.HandleWakeUp))
 	r.GET("/is_sleeping", c.HandleIsSleeping)
-	r.GET("/admin/config", c.HandleGetAdminConfig)
-	r.POST("/admin/config", c.HandlePostAdminConfig)
+	r.GET("/admin/config", c.adminOnly(c.HandleGetAdminConfig))
+	r.POST("/admin/config", c.adminOnly(c.HandlePostAdminConfig))
 
 	handler := r.Handler
 	if c.simulator.Context.Config().LogHTTP {
@@ -122,6 +123,35 @@ func (c *Communication) startHTTPServer(ctx context.Context, listener net.Listen
 	}()
 
 	return server, errCh, nil
+}
+
+func (c *Communication) adminOnly(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+	return func(ctx *fasthttp.RequestCtx) {
+		if c.adminToken == "" {
+			if ctx.RemoteIP().IsLoopback() {
+				next(ctx)
+				return
+			}
+			err := api.NewError("Admin endpoints are restricted to loopback unless SIM_ADMIN_TOKEN is set", fasthttp.StatusForbidden, nil)
+			c.sendError(ctx, &err, false)
+			return
+		}
+
+		const bearerPrefix = "Bearer "
+		authorization := string(ctx.Request.Header.Peek(fasthttp.HeaderAuthorization))
+		supplied := ""
+		if len(authorization) >= len(bearerPrefix) && strings.EqualFold(authorization[:len(bearerPrefix)], bearerPrefix) {
+			supplied = strings.TrimSpace(authorization[len(bearerPrefix):])
+		}
+		if subtle.ConstantTimeCompare([]byte(c.adminToken), []byte(supplied)) == 1 {
+			next(ctx)
+			return
+		}
+
+		ctx.Response.Header.Set(fasthttp.HeaderWWWAuthenticate, "Bearer")
+		err := api.NewError("Valid admin bearer token required", fasthttp.StatusUnauthorized, nil)
+		c.sendError(ctx, &err, false)
+	}
 }
 
 // getRequestID retrieves the request ID from the X-Request-Id header or generates a new one if not present
@@ -968,7 +998,11 @@ func formatRequestHeaders(h *fasthttp.RequestHeader) string {
 	for key, value := range h.All() {
 		b.Write(key)
 		b.WriteString(": ")
-		b.Write(value)
+		if strings.EqualFold(string(key), fasthttp.HeaderAuthorization) {
+			b.WriteString("[REDACTED]")
+		} else {
+			b.Write(value)
+		}
 		b.WriteByte('\n')
 	}
 	return b.String()
